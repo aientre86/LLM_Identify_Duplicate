@@ -34,6 +34,57 @@ flowchart LR
 
 ---
 
+## How It Works Under the Hood
+
+### 1. Data Normalization
+
+Before any comparison happens, each row's noisy fields are cleaned and standardized into comparable features:
+
+- **Date Normalization (`parse_date`):**
+  Excel sheets often mix date formats in Column `C`. The script normalizes all of them into a standard `YYYY-MM-DD` date:
+  - Native Excel `date` / `datetime` objects are used directly.
+  - Excel 1900 serial numbers (e.g., `46366`) are converted via `1899-12-30 + N days`.
+  - Free-text dates (e.g., `2026-12-06 (Date detected; initial compromise date not disclosed)`) are extracted with a `YYYY-MM-DD` / `YYYY/MM/DD` regex.
+  - If Column `C` is empty or unparseable, the script falls back to extracting a publication date embedded in Column `A` (`title`).
+
+- **Text & Number Normalization (`extract_features`):**
+  Columns `A` (`title`), `D` (`desc`), and `H` (`Organisation`) are combined and lowercased, then normalized for common reporting variations:
+  - **Scale / unit normalization:** `1.7 million`, `1.7 mn.`, and `1.7m` are all unified to `1.7m`.
+  - **Comma-separated numbers:** `46,000` becomes `46000`.
+  - **Domain stopword removal:** Both standard English stopwords and generic aviation/cyber terms (`cyberattack`, `breach`, `ransomware`, `airline`, `airport`, `passenger`, `warning`, `infrastructure`, etc.) are stripped so two unrelated aviation ransomware stories don't look artificially similar.
+  - **Unigrams + Bigrams:** The script builds a token frequency counter of single words and consecutive word pairs (e.g., `changi_airport`, `passport_details`) to preserve phrase context.
+
+- **Organisation Entity Extraction:**
+  Distinctive tokens are extracted from Column `H` (`Organisation`) after filtering out generic sector words (`airport`, `airlines`, `group`, `international`, `european`, `authority`, `transport`, `control`, etc.). As a result, `Changi Airport`, `Singapore Changi Airport`, and `Changi Airport Group (CAG)` all converge on the core entity token `changi`.
+
+---
+
+### 2. TF-IDF + Entity/Number Blocking
+
+Sending every new row with all previously seen rows to an LLM would be slow, expensive in context length, and error-prone on 8B models. **Blocking** is a fast, deterministic local filter that narrows the search space down to only the **top K (default: 3)** most plausible earlier `"Yes"` incidents:
+
+1. **Date-Window Filter:**
+   Only compares the new row against earlier `"Yes"` rows within `--date-window` days (default: **±45 days**). If either row has no parseable date, it is kept eligible rather than dropped.
+
+2. **TF-IDF Cosine Similarity (`compute_idf` & `cosine_tfidf`):**
+   - Computes smoothed Inverse Document Frequency across all populated rows:
+     `idf(t) = ln((N + 1) / (df(t) + 1)) + 1`
+   - Rare, incident-specific tokens (`changi`, `amadeus`, `airblue`, `cairn`, `46000`) automatically receive high weight, while frequent words receive low weight.
+   - Computes the cosine similarity between the new row's TF-IDF vector and each eligible candidate's vector.
+
+3. **Entity & Distinctive-Number Boost (`similarity_score`):**
+   Paraphrased headlines or multi-incident roundups can have modest overall text overlap even when they refer to the exact same breach. To catch those, the script adds bounded boosts on top of TF-IDF cosine similarity:
+   - **Shared Organisation token boost:** `+0.10` per shared distinctive org token (capped at `+0.18`).
+   - **Shared Distinctive Number boost:** Extracts non-year numbers (e.g., `1.7m`, `46000`, `618000`, `433000`, excluding calendar years `2020–2039`) and adds `+0.08` per shared number (capped at `+0.12`).
+   - **Combined score:** `min(1.0, cosine_tfidf + org_boost + number_boost)`
+
+4. **Fast-Path vs. LLM Verification (`find_candidates`):**
+   - Candidates scoring below `--min-sim` (default: `0.18`) are discarded.
+   - If **no candidates** clear the threshold, the row takes the **fast-path** and is immediately marked `"Yes"` with zero LLM calls.
+   - Otherwise, only the top `--top-k` (default: `3`) candidates are passed to the local Ollama model (`temperature: 0`, strict boolean JSON schema `is_duplicate: true | false`) for final semantic verification.
+
+---
+
 ## Features
 
 - **100% Local & Free:** Runs on local models via [Ollama](https://ollama.com/) (`llama3.1:8b`, `llama3:8b`, `qwen2.5:7b`, etc.) — no cloud API keys required and sensitive threat-intel data never leaves your machine.
