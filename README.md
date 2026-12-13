@@ -73,10 +73,21 @@ Sending every new row with all previously seen rows to an LLM would be slow, exp
    - Computes the cosine similarity between the new row's TF-IDF vector and each eligible candidate's vector.
 
 3. **Entity & Distinctive-Number Boost (`similarity_score`):**
-   Paraphrased headlines or multi-incident roundups can have modest overall text overlap even when they refer to the exact same breach. To catch those, the script adds bounded boosts on top of TF-IDF cosine similarity:
+   Paraphrased headlines or multi-incident roundups can have modest overall text overlap even when they refer to the exact same breach. To ensure those rows still reach the LLM, the script adds small, capped bonuses on top of TF-IDF cosine similarity:
    - **Shared Organisation token boost:** `+0.10` per shared distinctive org token (capped at `+0.18`).
    - **Shared Distinctive Number boost:** Extracts non-year numbers (e.g., `1.7m`, `46000`, `618000`, `433000`, excluding calendar years `2020–2039`) and adds `+0.08` per shared number (capped at `+0.12`).
    - **Combined score:** `min(1.0, cosine_tfidf + org_boost + number_boost)`
+
+   **Worked example** — comparing *"Changi Airport: cyber-attack exposes passport details of 1.7M passengers"* against *"One of the World's Busiest Airports Was Hit by a Data Breach Exposing 1.7 Million Travelers..."*:
+
+   | Component | Match Found | Score |
+   | :--- | :--- | :---: |
+   | Raw TF-IDF cosine | Modest word overlap (*passport*, *exposed*, etc.) | `0.12` |
+   | Org token boost | Both share `changi` in Column `H` | `+0.10` |
+   | Number boost | Both share `1.7m` (*"1.7M"* / *"1.7 Million"*) | `+0.08` |
+   | **Final blocking score** | `0.12 + 0.10 + 0.08` | **`0.30`** |
+
+   Without the boost (`0.12 < 0.18`), the paraphrased row would skip the LLM and be missed; with the boost (`0.30 >= 0.18`), it passes the gate so Ollama can inspect it. **Important:** the boost *never* marks a row as `"duplicate"` on its own — it only decides which candidates are worth showing to the LLM (for example, two *different* FAA stories share `faa` and get sent to Ollama, which still marks them `"Yes"`).
 
 4. **Fast-Path vs. LLM Verification (`find_candidates`):**
    - Candidates scoring below `--min-sim` (default: `0.18`) are discarded.
